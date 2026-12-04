@@ -19,6 +19,9 @@ services:
       UDP_PORT: "${UDP_PORT:-9999}"
       WEB_HOST: "0.0.0.0"
       WEB_PORT: "8000"
+      # 自检：探测目标（容器内发到本进程收包端口）与默认每次等待时长
+      SELFCHECK_TARGET_HOST: "127.0.0.1"
+      SELFCHECK_WAIT_MS: "${SELFCHECK_WAIT_MS:-1000}"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/config', timeout=3).status==200 else 1)"]
       interval: 5s

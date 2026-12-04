@@ -11,6 +11,7 @@ from flask import Flask, Response, jsonify, render_template, request
 from . import sender as sender_mod
 from .config import Config
 from .pool import CaptureInProgress, CaptureRejected, CaptureManager
+from .selfcheck import SelfCheckManager
 
 log = logging.getLogger("web")
 
@@ -97,14 +98,19 @@ class SampleJobRegistry:
 
 
 def create_app(config: Config | None = None,
-               manager: CaptureManager | None = None) -> Flask:
+               manager: CaptureManager | None = None,
+               selfcheck: SelfCheckManager | None = None) -> Flask:
     cfg = config or Config.from_env()
     mgr = manager or CaptureManager(cfg)
+    sck = selfcheck or SelfCheckManager(cfg)
+    if mgr.selfcheck is None:
+        mgr.selfcheck = sck
     sample_jobs = SampleJobRegistry(cfg)
 
     app = Flask(__name__)
     app.json.ensure_ascii = False
     app.config["CAPTURE_MANAGER"] = mgr
+    app.config["SELFCHECK_MANAGER"] = sck
     app.config["SAMPLE_JOBS"] = sample_jobs
 
     # ------------------------------------------------------------------ page
@@ -179,6 +185,24 @@ def create_app(config: Config | None = None,
     @app.get("/api/sample/jobs")
     def api_sample_jobs():
         return jsonify({"ok": True, "jobs": sample_jobs.list_jobs()})
+
+    # ------------------------------------------------------------ self-check
+    @app.post("/api/selfcheck")
+    def api_selfcheck_start():
+        payload = request.get_json(silent=True) or {}
+        check = sck.submit(payload.get("wait_ms"))
+        return jsonify({"ok": True, "check": check}), 202
+
+    @app.get("/api/selfcheck")
+    def api_selfcheck_list():
+        return jsonify({"ok": True, "selfcheck": sck.stats()})
+
+    @app.get("/api/selfcheck/<cid>")
+    def api_selfcheck_detail(cid: str):
+        check = sck.get(cid)
+        if check is None:
+            return _err(404, "NOT_FOUND", "自检记录不存在")
+        return jsonify({"ok": True, "check": check})
 
     @app.get("/api/health")
     def api_health():

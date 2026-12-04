@@ -17,6 +17,9 @@ const els = {
   senderForm: $("sender-form"), sendCount: $("send-count"), sendInterval: $("send-interval"),
   sendSize: $("send-size"), sendJump: $("send-jump"), btnSend: $("btn-send-sample"),
   sampleStatus: $("sample-status"),
+  selfcheckForm: $("selfcheck-form"), selfcheckWait: $("selfcheck-wait"),
+  btnSelfcheck: $("btn-selfcheck"), selfcheckStatus: $("selfcheck-status"),
+  selfcheckMeta: $("selfcheck-meta"), selfcheckTbody: $("selfcheck-tbody"),
   rollingTbody: $("rolling-tbody"), rollingMeta: $("rolling-meta"),
   capturesTbody: $("captures-tbody"),
 };
@@ -78,6 +81,7 @@ function renderStats(stats) {
   renderConfig(cfg);
 
   els.statTotal.textContent = stats.total_received;
+  if (stats.probe_received != null) lastProbeReceived = stats.probe_received;
   els.statRolling.textContent = stats.rolling_count;
   els.statRollingN.textContent = `/ ${cfg.n_history}`;
   els.statUsed.textContent = stats.used_slots;
@@ -262,6 +266,99 @@ async function sendSample(ev) {
   }
 }
 
+function fmtMs(v) {
+  if (v == null) return "–";
+  return v < 1 ? "<1 ms" : `${v.toFixed(v < 100 ? 1 : 0)} ms`;
+}
+
+const SC_STATUS = {
+  passed: "通过",
+  timeout: "超时",
+  error: "发送失败",
+  waiting_send: "进行中",
+  waiting_read: "进行中",
+  waiting_pool: "进行中",
+};
+
+let lastProbeReceived = null;
+
+function renderSelfcheck(sc) {
+  if (!sc) return;
+  els.selfcheckMeta.textContent =
+    `→ ${sc.target} · 发包最小间隔 ${sc.min_send_gap_ms} ms · 排队 ${sc.queued}` +
+    (lastProbeReceived == null ? "" : ` · 已收探测 ${lastProbeReceived}（不计业务）`);
+  const checks = sc.checks || [];
+  if (!checks.length) {
+    els.selfcheckTbody.innerHTML =
+      `<tr><td colspan="8" class="empty">尚未执行自检。</td></tr>`;
+    return;
+  }
+  els.selfcheckTbody.innerHTML = checks.map((c) => {
+    let badge;
+    if (c.status === "passed") badge = `<span class="badge badge-completed">通过</span>`;
+    else if (c.status === "timeout") badge = `<span class="badge badge-timeout">${escapeHtml(c.stage_label)}</span>`;
+    else if (c.status === "error") badge = `<span class="badge badge-timeout">发送失败</span>`;
+    else badge = `<span class="badge badge-collecting">${escapeHtml(c.stage_label)}</span>`;
+
+    const sent = c.sent_at
+      ? `${fmtTime(c.sent_at)}<br><span style="color:#64789c;font-size:11px">${c.adopted ? "已采信" : "发出 · 未采信"}</span>`
+      : "尚未发出";
+
+    const timeoutStage = c.status === "timeout" ? c.timeout_stage : null;
+    const cell = (stage, v) => {
+      const hot = timeoutStage === stage ? ` style="color:var(--err);font-weight:600"` : "";
+      return `<span class="mono"${hot}>${fmtMs(v)}</span>`;
+    };
+    return `
+      <tr>
+        <td class="mono">#${c.number}</td>
+        <td>${badge}</td>
+        <td class="mono" style="font-size:12px">${sent}</td>
+        <td>${cell("send", c.send_wait_ms)}</td>
+        <td>${cell("read", c.read_wait_ms)}</td>
+        <td>${cell("pool", c.pool_wait_ms)}</td>
+        <td class="mono">${c.status === "passed" || c.status === "timeout" ? fmtMs(c.total_ms) : "–"}</td>
+        <td class="mono">${c.wait_ms} ms</td>
+      </tr>`;
+  }).join("");
+}
+
+async function refreshSelfcheck() {
+  try {
+    const r = await api("/api/selfcheck");
+    if (r.ok && r.body && r.body.ok) renderSelfcheck(r.body.selfcheck);
+  } catch (_) { /* page-level banner handles connectivity */ }
+}
+
+async function startSelfcheck(ev) {
+  ev.preventDefault();
+  const waitMs = Number(els.selfcheckWait.value) || 1000;
+  els.btnSelfcheck.disabled = true;
+  els.selfcheckStatus.className = "action-hint";
+  els.selfcheckStatus.textContent = `自检已提交（每次等待 ${waitMs} ms），等待发包额度…`;
+  try {
+    const r = await api("/api/selfcheck", {
+      method: "POST",
+      body: JSON.stringify({ wait_ms: waitMs }),
+    });
+    if (r.ok && r.body && r.body.ok) {
+      const c = r.body.check;
+      els.selfcheckStatus.textContent =
+        `自检 #${c.number} 已受理 → ${c.target}；每次等待 ${c.wait_ms} ms。` +
+        `相邻实发至少间隔 1 秒，若前面有自检请等待其额度。`;
+    } else {
+      els.selfcheckStatus.className = "action-hint flash-err";
+      els.selfcheckStatus.textContent = `自检被拒绝：${(r.body || {}).error || r.status}`;
+    }
+  } catch (e) {
+    els.selfcheckStatus.className = "action-hint flash-err";
+    els.selfcheckStatus.textContent = `自检请求失败：${e}`;
+  } finally {
+    els.btnSelfcheck.disabled = false;
+    refreshSelfcheck();
+  }
+}
+
 function tickClock() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
@@ -270,7 +367,10 @@ function tickClock() {
 
 els.btnCapture.addEventListener("click", createCapture);
 els.senderForm.addEventListener("submit", sendSample);
+els.selfcheckForm.addEventListener("submit", startSelfcheck);
 tickClock();
 setInterval(tickClock, 1000);
 refresh();
+refreshSelfcheck();
 setInterval(refresh, 1000);
+setInterval(refreshSelfcheck, 800);

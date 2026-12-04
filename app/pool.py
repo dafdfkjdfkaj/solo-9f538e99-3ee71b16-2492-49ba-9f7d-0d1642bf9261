@@ -127,18 +127,38 @@ class CaptureManager:
         self._order: list[str] = []
 
         self.total_received = 0
+        self.probe_received = 0          # self-check probes seen; never business
         self.rejected_count = 0
         self.last_rejection: Optional[dict] = None
+
+        # Optional observer invoked at the body-allocation point.  Probe
+        # datagrams are classified here, before any slot is taken, and are
+        # handed to the observer instead of entering the pool.
+        self.selfcheck = None
 
     # ------------------------------------------------------------------ ingest
     def ingest(self, data: bytes, recv_ts: Optional[float] = None,
                src: tuple[str, int] = ("0.0.0.0", 0),
-               dst: tuple[str, int] = ("0.0.0.0", 0)) -> Packet:
-        """Store one received datagram and fan it out to active captures."""
+               dst: tuple[str, int] = ("0.0.0.0", 0)) -> Optional[Packet]:
+        """Store one received datagram and fan it out to active captures.
+
+        Self-check probe datagrams (magic ``TLMP``) are observed at exactly
+        the point where a body slot would otherwise be allocated, then dropped:
+        they must never reach the rolling window, a capture or the counters.
+        """
         if recv_ts is None:
             recv_ts = time.time()
         data = bytes(data)
         with self.lock:
+            observer = self.selfcheck
+            # The pool point is here: the manager lock is held and the body
+            # slot is about to be allocated.  Timestamp it now, not with the
+            # pre-lock reception timestamp.
+            if observer is not None and observer.observe_pool(data):
+                # Probe traffic: did not allocate a body, did not count.
+                self.probe_received += 1
+                return None
+
             pid = next(self._pid_seq)
             pkt = Packet(
                 pid=pid,
@@ -343,6 +363,7 @@ class CaptureManager:
             return {
                 "config": self.cfg.public(),
                 "total_received": self.total_received,
+                "probe_received": self.probe_received,
                 "rolling_count": len(self._rolling),
                 "rolling": rolling,
                 "used_slots": used,

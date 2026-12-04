@@ -105,6 +105,20 @@
         <button type="submit" class="btn btn-secondary" id="btn-send-sample">发送样例报文</button>
       </form>
       <div class="action-hint" id="sample-status"></div>
+
+      <hr class="divider">
+
+      <div class="panel-head"><h2>UDP 自检</h2><span class="panel-meta" id="selfcheck-meta">–</span></div>
+      <p class="help">
+        向本机 UDP 收包端口发一个探测报文：它必须被<b>原接收线程</b>读出并走到
+        <b>槽位池入池点</b>才算通过。探测不计入滚动窗口、抓包和遥测计数。
+        每次等待可单独填写时长；并发自检共用发包额度，相邻两次实发至少间隔 1 秒。
+      </p>
+      <form id="selfcheck-form" class="sender-form selfcheck-form">
+        <label>每次等待时长 ms<input type="number" id="selfcheck-wait" value="1000" min="1" max="60000"></label>
+        <button type="submit" class="btn btn-secondary" id="btn-selfcheck">⇅ 执行 UDP 自检</button>
+      </form>
+      <div class="action-hint" id="selfcheck-status"></div>
     </div>
 
     <div class="panel">
@@ -138,6 +152,27 @@
         </thead>
         <tbody id="captures-tbody">
           <tr><td colspan="7" class="empty">还没有抓包记录。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>UDP 自检记录</h2>
+      <span class="panel-meta">每次自检的探测发出时刻、三段等待耗时与结论（不含业务报文）</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table selfcheck-table">
+        <thead>
+          <tr>
+            <th>#</th><th>状态</th><th>采用的探测发出时刻</th>
+            <th>等待发包</th><th>等待 UDP 读取</th><th>等待入池</th>
+            <th>总耗时</th><th>每次等待</th>
+          </tr>
+        </thead>
+        <tbody id="selfcheck-tbody">
+          <tr><td colspan="8" class="empty">尚未执行自检。</td></tr>
         </tbody>
       </table>
     </div>

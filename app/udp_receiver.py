@@ -94,10 +94,16 @@ class UdpReceiver:
                 continue
 
             src_ip, src_port = addr[0], addr[1]
+            recv_ts = time.time()
+            observer = getattr(self.manager, "selfcheck", None)
+            if observer is not None:
+                # The receiver's read point: the probe has left the kernel
+                # socket (recvmsg/recvfrom returned) and is handed downstream.
+                observer.observe_read(data, recv_ts)
             try:
                 self.manager.ingest(
                     data,
-                    recv_ts=time.time(),
+                    recv_ts=recv_ts,
                     src=(src_ip, src_port),
                     dst=(dst_ip, self.port),
                 )

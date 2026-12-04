@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,7 +32,9 @@ sys.path.insert(0, str(ROOT))
 from app.config import Config  # noqa: E402
 from app.pcap import extract_udp_payload, read_pcap  # noqa: E402
 from app.pool import CaptureRejected, CaptureManager  # noqa: E402
+from app.selfcheck import SelfCheckManager, build_probe, is_probe_payload  # noqa: E402
 from app.sender import build_packet, send_burst  # noqa: E402
+from app.udp_receiver import UdpReceiver  # noqa: E402
 
 FAILURES: list[str] = []
 PASSES = 0
@@ -174,6 +177,145 @@ def run_unit_tests() -> None:
           f"U3 rolling keeps sliding to latest N after completion/rejection (got {rolling_seqs})")
     check(st["used_slots"] + st["reserved_slots"] <= cfg3.slot_total,
           "U3 invariant used+reserved <= S holds")
+
+
+# ---------------------------------------------------------------- selfcheck unit
+class _FakeObserver:
+    """Records probe classification calls, simulating the manager hook."""
+
+    def __init__(self):
+        self.pool_calls = 0
+        self.read_calls = 0
+
+    def observe_pool(self, data, ts=None):
+        if is_probe_payload(data):
+            self.pool_calls += 1
+            return True
+        return False
+
+    def observe_read(self, data, ts=None):
+        if is_probe_payload(data):
+            self.read_calls += 1
+            return True
+        return False
+
+
+class _FakeConfig:
+    def __init__(self, n, m, s):
+        self.n_history, self.m_post, self.slot_total = n, m, s
+
+    def public(self):
+        return {"n_history": self.n_history, "m_post": self.m_post,
+                "slot_total": self.slot_total}
+
+
+def run_selfcheck_unit_tests() -> None:
+    print("\n=== Part 1b: self-check probe isolation (in-process) ===")
+
+    # S1: a probe datagram is classified at the pool point and never stored.
+    cfg = _FakeConfig(n=4, m=4, s=16)
+    mgr = CaptureManager(cfg)
+    obs = _FakeObserver()
+    mgr.selfcheck = obs
+    for i in range(4):
+        mgr.ingest(build_packet(1 + i, size=128), recv_ts=1000 + i,
+                  src=("127.0.0.1", 5000), dst=("127.0.0.1", 9999))
+    before = mgr.stats()
+    result = mgr.ingest(build_probe(0x1234), recv_ts=1010,
+                        src=("127.0.0.1", 5001), dst=("127.0.0.1", 9999))
+    after = mgr.stats()
+    check(result is None, "S1 ingest returns None for a probe datagram")
+    check(obs.pool_calls == 1 and obs.read_calls == 0,
+          f"S1 probe reaches exactly the pool hook (pool={obs.pool_calls})")
+    check(after["total_received"] == before["total_received"] == 4,
+          f"S1 probe is not counted as telemetry (total={after['total_received']})")
+    check(after["probe_received"] == 1, "S1 probe is counted separately as probe_received")
+    check(after["rolling_count"] == 4 and
+          [p["seq"] for p in after["rolling"]] == [1, 2, 3, 4],
+          f"S1 probe does not enter the rolling window ({[p['seq'] for p in after['rolling']]})")
+    check(after["used_slots"] == before["used_slots"] == 4,
+          "S1 probe allocates no slot body")
+
+    # S2: a probe sent during a collecting capture does not advance it or
+    #     appear in its PCAP.
+    cap = mgr.create_capture()
+    mgr.ingest(build_packet(5, size=128), recv_ts=2000,
+               src=("127.0.0.1", 5000), dst=("127.0.0.1", 9999))
+    mgr.ingest(build_probe(0xBEEF), recv_ts=2001,
+               src=("127.0.0.1", 5000), dst=("127.0.0.1", 9999))
+    check(len(cap.post_pids) == 1,
+          f"S2 probe between post packets does not fill the capture quota (got {len(cap.post_pids)})")
+    feed(mgr, 3, seq_start=6, ts0=3000.0)
+    check(cap.status == "completed", "S2 capture completes with exactly M business packets")
+    seqs = pcap_seqs(mgr.pcap_bytes(cap.id))
+    check(seqs == [1, 2, 3, 4, 5, 6, 7, 8],
+          f"S2 PCAP contains only business packets in order (got {seqs})")
+
+    # S3: non-probe traffic with the sample magic still counts as business.
+    mgr.ingest(build_packet(9, size=128), recv_ts=4000,
+               src=("127.0.0.1", 5000), dst=("127.0.0.1", 9999))
+    check(mgr.stats()["probe_received"] == 2 and mgr.total_received == 9,
+          "S3 only TLMP-magic payloads are treated as probes")
+
+
+def run_selfcheck_stage_unit_tests() -> None:
+    print("\n=== Part 1c: self-check stage clocks (in-process) ===")
+
+    # S4: a probe whose pool point happens after the deadline is a pool-stage
+    #     timeout even though the read point was in time.
+    port = free_port()
+    cfg = make_config(n=4, m=4, s=16, port=port)
+    mgr = CaptureManager(cfg)
+    sc = SelfCheckManager(cfg)
+    rx = UdpReceiver(mgr, "127.0.0.1", port).start()
+    mgr.selfcheck = sc
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with mgr.lock:
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold_lock, daemon=True)
+    t.start()
+    held.wait(2)
+    cid = sc.submit(wait_ms=300)["id"]
+    time.sleep(0.75)
+    mid = sc.get(cid)
+    check(mid["status"] == "timeout" and mid["timeout_stage"] == "pool",
+          f"S4 blocked pool point times out at the pool stage (got {mid['status']}/{mid['timeout_stage']})")
+    check(mid["sent_at"] is not None and mid["read_at"] is not None,
+          "S4 probe was really emitted and really read before the pool delay")
+    check(mid["adopted"] is False and mid["adopted_probe_sent_at"] is None,
+          "S4 timed-out probe is not adopted even though it was sent")
+    check(mid["sent_at"] is not None,
+          "S4 the actually sent probe timestamp is still shown for diagnosis")
+    release.set()
+    t.join()
+    time.sleep(0.2)
+    late = sc.get(cid)
+    check(late["late_pool_at"] is not None and late["status"] == "timeout",
+          f"S4 late pool arrival is recorded for diagnosis but stays a failure "
+          f"(late_pool_at={late['late_pool_at']})")
+    late_stats = mgr.stats()
+    check(late_stats["total_received"] == 0 and late_stats["probe_received"] == 1,
+          f"S4 late probe never becomes a business packet "
+          f"(total={late_stats['total_received']} probe={late_stats['probe_received']})")
+    rx.stop()
+    sc.stop()
+
+    # S5: a probe with no listener times out at the read stage.
+    dead = make_config(n=4, m=4, s=16, port=1)
+    sc5 = SelfCheckManager(dead)
+    cid5 = sc5.submit(wait_ms=250)["id"]
+    time.sleep(0.6)
+    got = sc5.get(cid5)
+    check(got["status"] == "timeout" and got["timeout_stage"] == "read",
+          f"S5 unread probe times out at the read stage (got {got['status']}/{got['timeout_stage']})")
+    check(got["sent_at"] is not None and got["read_at"] is None,
+          "S5 read stage timeout distinguishes sent-but-never-read")
+    sc5.stop()
 
 
 # --------------------------------------------------------------------- e2e
@@ -384,6 +526,117 @@ def run_e2e_tests() -> None:
         status, _ = http("GET", f"{base}/api/captures/deadbeef/pcap")
         check(status == 404, f"E10 unknown capture download -> 404 (got {status})")
 
+        # E11: two near-concurrent self-checks share the send quota (>=1 s apart)
+        sc_before = stats()
+
+        def sc_stats():
+            st, raw_sc = http("GET", f"{base}/api/selfcheck")
+            assert st == 200, raw_sc
+            return json.loads(raw_sc)["selfcheck"]
+
+        def wait_check(check_id, timeout=15.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                got = sc_stats()
+                for c in got["checks"]:
+                    if c["id"] == check_id and c["status"] in (
+                            "passed", "timeout", "error"):
+                        return c
+                time.sleep(0.1)
+            raise AssertionError(f"self-check {check_id} did not finish")
+
+        st1, raw1 = http("POST", f"{base}/api/selfcheck", {"wait_ms": 1500})
+        st2, raw2 = http("POST", f"{base}/api/selfcheck", {"wait_ms": 1500})
+        check(st1 == 202 and st2 == 202, f"E11 two concurrent checks accepted (202,202)")
+        c1 = json.loads(raw1)["check"]
+        c2 = json.loads(raw2)["check"]
+        check(c1["status"] == "waiting_send" and c2["status"] == "waiting_send",
+              f"E11 both admitted into the send queue (got {c1['status']}/{c2['status']})")
+        done1 = wait_check(c1["id"])
+        done2 = wait_check(c2["id"])
+        check(done1["status"] == "passed" and done2["status"] == "passed",
+              f"E11 both probes reached the pool point (got {done1['status']}/{done2['status']})")
+        check(done2["sent_at"] - done1["sent_at"] >= 1.0,
+              f"E11 adjacent real sends >= 1 s apart (gap={done2['sent_at'] - done1['sent_at']:.4f}s)")
+        check(done2["send_wait_ms"] >= 900,
+              f"E11 second check reports waiting for the send quota ({done2['send_wait_ms']} ms)")
+        check(done1["adopted_probe_sent_at"] == done1["sent_at"] and
+              done2["adopted_probe_sent_at"] == done2["sent_at"],
+              "E11 adopted checks expose the probe send timestamp that was actually used")
+        check(done1["send_wait_ms"] is not None and done1["read_wait_ms"] is not None
+              and done1["pool_wait_ms"] is not None,
+              f"E11 per-stage elapsed times exposed: send={done1['send_wait_ms']} "
+              f"read={done1['read_wait_ms']} pool={done1['pool_wait_ms']}")
+
+        # Probes must not perturb business accounting.
+        after_sc = stats()
+        check(after_sc["total_received"] == sc_before["total_received"],
+              f"E11 probes not counted as telemetry ({sc_before['total_received']} -> {after_sc['total_received']})")
+        check(after_sc["probe_received"] == 2,
+              f"E11 two probes counted separately (probe_received={after_sc['probe_received']})")
+        check(after_sc["rolling_count"] == sc_before["rolling_count"],
+              "E11 probes do not enter the rolling window")
+        check(after_sc["used_slots"] == sc_before["used_slots"] and
+              after_sc["reserved_slots"] == sc_before["reserved_slots"],
+              f"E11 probes allocate no slots (used={after_sc['used_slots']}/reserved={after_sc['reserved_slots']})")
+
+        # E12: short wait budget expires while queued behind the send quota.
+        st3, raw3 = http("POST", f"{base}/api/selfcheck", {"wait_ms": 100})
+        check(st3 == 202, "E12 short-budget check admitted")
+        c3 = json.loads(raw3)["check"]
+        done3 = wait_check(c3["id"], timeout=5)
+        check(done3["status"] == "timeout" and done3["timeout_stage"] == "send",
+              f"E12 short check times out at the send stage (got {done3['status']}/{done3['timeout_stage']})")
+        check(done3["sent_at"] is None and done3["adopted"] is False,
+              "E12 a check that never actually sent is not adopted")
+        st4, raw4 = http("POST", f"{base}/api/selfcheck", {"wait_ms": 1500})
+        c4 = json.loads(raw4)["check"]
+        done4 = wait_check(c4["id"], timeout=15)
+        check(done4["status"] == "passed",
+              f"E12 following check still passes after an expired one (got {done4['status']})")
+        check(done4["sent_at"] - done2["sent_at"] <= 1.8,
+              f"E12 expired check did not consume a send slot "
+              f"(gap from last real send={done4['sent_at'] - done2['sent_at']:.4f}s, expected ~1s)")
+
+        # E13: capture frame order is unaffected by probes sent during collection.
+        feed_before = stats()
+        send_burst("127.0.0.1", udp_port, 4, interval=0.02, seq_start=13, size=128)
+        wait_stats(lambda s: s["total_received"] == feed_before["total_received"] + 4,
+                   label="4 business packets before an interleaved probe")
+        status_cap, body_cap = post_capture()
+        check(status_cap == 201, f"E13 capture admitted (status={status_cap})")
+        id_cap = body_cap["capture"]["id"]
+        st5, raw5 = http("POST", f"{base}/api/selfcheck", {"wait_ms": 2000})
+        c5 = json.loads(raw5)["check"]
+        done5 = wait_check(c5["id"], timeout=25)
+        check(done5["status"] == "passed",
+              f"E13 probe passes while a capture is collecting (got {done5['status']})")
+        send_burst("127.0.0.1", udp_port, 4, interval=0.02, seq_start=17, size=128)
+
+        def cap_status():
+            s = stats()
+            return {c["id"]: c["status"] for c in s["captures"]}.get(id_cap)
+
+        end = time.time() + 15
+        while time.time() < end and cap_status() != "completed":
+            time.sleep(0.15)
+        check(cap_status() == "completed", "E13 capture completes with M business packets only")
+        _, raw_cap = http("GET", f"{base}/api/captures/{id_cap}/pcap")
+        seqs_cap = pcap_seqs(raw_cap)
+        check(seqs_cap == [13, 14, 15, 16, 17, 18, 19, 20],
+              f"E13 PCAP frame order is business-only, no probe frames (got {seqs_cap})")
+        payloads = [extract_udp_payload(r.frame) for r in read_pcap(raw_cap)]
+        check(all(p[:4] == b"TLM1" for p in payloads),
+              "E13 every captured frame carries business TLM1 payload")
+        final_sc = stats()
+        check(final_sc["probe_received"] == 4,
+              f"E13 four emitted probes tracked separately; the send-expired one never "
+              f"hit the wire (probe_received={final_sc['probe_received']})")
+        check(final_sc["total_received"] == feed_before["total_received"] + 8,
+              f"E13 business counter advanced by exactly 8 (got {final_sc['total_received']})")
+
+        http("DELETE", f"{base}/api/captures/{id_cap}")
+
     finally:
         proc.terminate()
         try:
@@ -406,6 +659,8 @@ def main() -> int:
     print(f"python: {sys.executable}")
     print("=" * 72)
     run_unit_tests()
+    run_selfcheck_unit_tests()
+    run_selfcheck_stage_unit_tests()
     run_e2e_tests()
     print("\n" + "=" * 72)
     print(f"RESULT: {PASSES} checks passed, {len(FAILURES)} failed")

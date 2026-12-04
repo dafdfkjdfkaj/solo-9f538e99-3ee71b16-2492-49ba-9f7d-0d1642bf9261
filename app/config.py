@@ -33,6 +33,8 @@ class Config:
     web_host: str
     web_port: int
     sample_target_host: str  # host used by the in-page sample sender
+    selfcheck_target_host: str = "127.0.0.1"
+    selfcheck_wait_ms: int = 1000
 
     @classmethod
     def from_env(cls, environ: dict | None = None) -> "Config":
@@ -47,6 +49,8 @@ class Config:
             web_host=env.get("WEB_HOST", "0.0.0.0"),
             web_port=_int_env(env, "WEB_PORT", 8000),
             sample_target_host=env.get("SAMPLE_TARGET_HOST", "127.0.0.1"),
+            selfcheck_target_host=env.get("SELFCHECK_TARGET_HOST", "127.0.0.1"),
+            selfcheck_wait_ms=_int_env(env, "SELFCHECK_WAIT_MS", 1000),
         )
 
     def public(self) -> dict:
@@ -59,4 +63,6 @@ class Config:
             "udp_port": self.udp_port,
             "web_host": self.web_host,
             "web_port": self.web_port,
+            "selfcheck_wait_ms": self.selfcheck_wait_ms,
+            "selfcheck_target_host": self.selfcheck_target_host,
         }

@@ -7,6 +7,7 @@ import sys
 
 from .config import Config
 from .pool import CaptureManager
+from .selfcheck import SelfCheckManager
 from .udp_receiver import UdpReceiver
 from .web import create_app
 
@@ -39,12 +40,15 @@ def main() -> int:
         )
 
     manager = CaptureManager(cfg)
+    selfcheck = SelfCheckManager(cfg)
+    manager.selfcheck = selfcheck
     receiver = UdpReceiver(manager, cfg.udp_host, cfg.udp_port).start()
-    app = create_app(cfg, manager)
+    app = create_app(cfg, manager, selfcheck)
 
     def _shutdown(signum, _frame):
         log.info("received signal %s, shutting down", signum)
         receiver.stop()
+        selfcheck.stop()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _shutdown)
@@ -57,6 +61,7 @@ def main() -> int:
                 threaded=True, use_reloader=False, debug=False)
     finally:
         receiver.stop()
+        selfcheck.stop()
     return 0
 
 
